@@ -1,20 +1,1273 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <mbedtls/base64.h>
+#include <time.h>
 
-------------------------------
-WiFi status = 3 : WL_CONNECTED
-SSID    : RichAge_A5
-IP      : 192.168.139.1
-Gateway : 192.168.139.106
-RSSI    : -37 dBm
-Channel : 1
-MAC     : 10:20:BA:CE:4C:FC
-------------------------------
+// =====================================================
+// WiFi
+// =====================================================
 
-------------------------------
-WiFi status = 3 : WL_CONNECTED
-SSID    : RichAge_A5
-IP      : 192.168.139.1
-Gateway : 192.168.139.106
-RSSI    : -32 dBm
-Channel : 1
-MAC     : 10:20:BA:CE:4C:FC
-------------------------------
+const char* WIFI_SSID = "RichAge_A5";
+const char* WIFI_PASSWORD = "你的WiFi密碼";
+
+// =====================================================
+// GitHub
+// =====================================================
+
+// 請建立新的 Fine-grained PAT
+// 權限：eps32-HT-data -> Contents -> Read and write
+
+const char* GITHUB_TOKEN = "github_pat_你的Token";
+
+const char* GITHUB_OWNER = "shihcmc";
+const char* GITHUB_REPO = "eps32-HT-data";
+const char* GITHUB_BRANCH = "main";
+
+// =====================================================
+// NTP
+// 台灣 UTC+8
+// =====================================================
+
+const char* NTP_SERVER1 = "pool.ntp.org";
+const char* NTP_SERVER2 = "time.google.com";
+
+const long GMT_OFFSET_SEC = 8 * 3600;
+const int DAYLIGHT_OFFSET_SEC = 0;
+
+// =====================================================
+// 每10秒量測
+// =====================================================
+
+const unsigned long READ_INTERVAL = 10000;
+
+unsigned long lastReadTime = 0;
+
+// 最近一次 ESP32-C3 晶片溫度
+float latestChipTemp = 0.0;
+
+// 是否已有有效溫度
+bool temperatureValid = false;
+
+// =====================================================
+// WiFi reconnect
+// =====================================================
+
+unsigned long lastWiFiRetry = 0;
+
+const unsigned long WIFI_RETRY_INTERVAL = 30000;
+
+// =====================================================
+// 防止同一個10分鐘時間點重複上傳
+// =====================================================
+
+int lastUploadYear = -1;
+int lastUploadDay = -1;
+int lastUploadHour = -1;
+int lastUploadMinute = -1;
+
+// =====================================================
+// WiFi Event
+// =====================================================
+
+void WiFiEvent(WiFiEvent_t event,
+               WiFiEventInfo_t info)
+{
+  switch (event)
+  {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+
+      Serial.println(
+        "[WiFi] Connected to AP"
+      );
+
+      break;
+
+
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+
+      Serial.print(
+        "[WiFi] IP: "
+      );
+
+      Serial.println(
+        WiFi.localIP()
+      );
+
+      break;
+
+
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+
+      Serial.print(
+        "[WiFi] Disconnected, reason = "
+      );
+
+      Serial.println(
+        info.wifi_sta_disconnected.reason
+      );
+
+      break;
+
+
+    default:
+      break;
+  }
+}
+
+// =====================================================
+// WiFi connection
+// =====================================================
+
+void connectWiFi()
+{
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    return;
+  }
+
+  Serial.println();
+
+  Serial.print(
+    "Connecting WiFi: "
+  );
+
+  Serial.println(
+    WIFI_SSID
+  );
+
+  WiFi.mode(WIFI_STA);
+
+  WiFi.begin(
+    WIFI_SSID,
+    WIFI_PASSWORD
+  );
+
+  Serial.println(
+    "WiFi.begin() started"
+  );
+}
+
+// =====================================================
+// NTP
+// =====================================================
+
+bool syncTime()
+{
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    return false;
+  }
+
+  Serial.println();
+  Serial.println("Syncing NTP...");
+
+  configTime(
+    GMT_OFFSET_SEC,
+    DAYLIGHT_OFFSET_SEC,
+    NTP_SERVER1,
+    NTP_SERVER2
+  );
+
+  struct tm timeinfo;
+
+  if (!getLocalTime(&timeinfo, 15000))
+  {
+    Serial.println(
+      "NTP sync FAILED"
+    );
+
+    return false;
+  }
+
+  Serial.print(
+    "NTP time: "
+  );
+
+  Serial.println(
+    &timeinfo,
+    "%Y-%m-%d %H:%M:%S"
+  );
+
+  return true;
+}
+
+// =====================================================
+// 日期
+// YYYY-MM-DD
+// =====================================================
+
+String getDateString()
+{
+  struct tm timeinfo;
+
+  if (!getLocalTime(&timeinfo))
+  {
+    return "";
+  }
+
+  char buffer[11];
+
+  strftime(
+    buffer,
+    sizeof(buffer),
+    "%Y-%m-%d",
+    &timeinfo
+  );
+
+  return String(buffer);
+}
+
+// =====================================================
+// 時間
+// HH:MM:SS
+// =====================================================
+
+String getTimeString()
+{
+  struct tm timeinfo;
+
+  if (!getLocalTime(&timeinfo))
+  {
+    return "";
+  }
+
+  char buffer[9];
+
+  strftime(
+    buffer,
+    sizeof(buffer),
+    "%H:%M:%S",
+    &timeinfo
+  );
+
+  return String(buffer);
+}
+
+// =====================================================
+// 日期時間
+// =====================================================
+
+String getDateTimeString()
+{
+  struct tm timeinfo;
+
+  if (!getLocalTime(&timeinfo))
+  {
+    return "TIME_NOT_SYNC";
+  }
+
+  char buffer[20];
+
+  strftime(
+    buffer,
+    sizeof(buffer),
+    "%Y-%m-%d %H:%M:%S",
+    &timeinfo
+  );
+
+  return String(buffer);
+}
+
+// =====================================================
+// GitHub URL
+//
+// 例如:
+//
+// https://api.github.com/repos/
+// shihcmc/eps32-HT-data/
+// contents/2026-11-30.json
+// =====================================================
+
+String getGitHubAPI()
+{
+  String date = getDateString();
+
+  if (date.length() == 0)
+  {
+    return "";
+  }
+
+  String url =
+    "https://api.github.com/repos/";
+
+  url += GITHUB_OWNER;
+
+  url += "/";
+
+  url += GITHUB_REPO;
+
+  url += "/contents/";
+
+  url += date;
+
+  url += ".json";
+
+  return url;
+}
+
+// =====================================================
+// Base64 Decode
+// =====================================================
+
+String base64Decode(String input)
+{
+  input.replace("\n", "");
+  input.replace("\r", "");
+
+  size_t outputLength = 0;
+
+  size_t bufferLength =
+    (input.length() * 3) / 4 + 16;
+
+  unsigned char* output =
+    new unsigned char[bufferLength];
+
+  if (output == nullptr)
+  {
+    Serial.println(
+      "Base64 decode memory ERROR"
+    );
+
+    return "";
+  }
+
+  int result =
+    mbedtls_base64_decode(
+      output,
+      bufferLength,
+      &outputLength,
+      (const unsigned char*)
+        input.c_str(),
+      input.length()
+    );
+
+  if (result != 0)
+  {
+    Serial.println(
+      "Base64 decode ERROR"
+    );
+
+    delete[] output;
+
+    return "";
+  }
+
+  String decoded;
+
+  decoded.reserve(
+    outputLength + 1
+  );
+
+  for (size_t i = 0;
+       i < outputLength;
+       i++)
+  {
+    decoded +=
+      (char)output[i];
+  }
+
+  delete[] output;
+
+  return decoded;
+}
+
+// =====================================================
+// Base64 Encode
+// =====================================================
+
+String base64Encode(
+  const String& input
+)
+{
+  size_t outputLength = 0;
+
+  size_t bufferLength =
+    4 *
+    ((input.length() + 2) / 3)
+    + 16;
+
+  unsigned char* output =
+    new unsigned char[bufferLength];
+
+  if (output == nullptr)
+  {
+    Serial.println(
+      "Base64 encode memory ERROR"
+    );
+
+    return "";
+  }
+
+  int result =
+    mbedtls_base64_encode(
+      output,
+      bufferLength,
+      &outputLength,
+      (const unsigned char*)
+        input.c_str(),
+      input.length()
+    );
+
+  if (result != 0)
+  {
+    Serial.println(
+      "Base64 encode ERROR"
+    );
+
+    delete[] output;
+
+    return "";
+  }
+
+  output[outputLength] = '\0';
+
+  String encoded =
+    String((char*)output);
+
+  delete[] output;
+
+  return encoded;
+}
+
+// =====================================================
+// GET GitHub 當日 JSON
+// =====================================================
+
+bool getGitHubFile(
+  String& content,
+  String& sha,
+  bool& fileExists
+)
+{
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    return false;
+  }
+
+  String apiURL =
+    getGitHubAPI();
+
+  if (apiURL.length() == 0)
+  {
+    return false;
+  }
+
+  String url =
+    apiURL +
+    "?ref=" +
+    GITHUB_BRANCH;
+
+  WiFiClientSecure client;
+
+  // 測試/個人資料記錄用
+  // 正式產品建議改成 CA 驗證
+  client.setInsecure();
+
+  HTTPClient https;
+
+  if (!https.begin(client, url))
+  {
+    Serial.println(
+      "GitHub HTTPS begin ERROR"
+    );
+
+    return false;
+  }
+
+  https.addHeader(
+    "Authorization",
+    "Bearer " +
+    String(GITHUB_TOKEN)
+  );
+
+  https.addHeader(
+    "Accept",
+    "application/vnd.github+json"
+  );
+
+  https.addHeader(
+    "X-GitHub-Api-Version",
+    "2022-11-28"
+  );
+
+  https.addHeader(
+    "User-Agent",
+    "ESP32-C3-Temperature-Logger"
+  );
+
+  int httpCode =
+    https.GET();
+
+  String response =
+    https.getString();
+
+  https.end();
+
+  Serial.print(
+    "GitHub GET: "
+  );
+
+  Serial.println(
+    httpCode
+  );
+
+  // =====================================
+  // 404：
+  // 今天還沒有 JSON
+  // =====================================
+
+  if (httpCode == 404)
+  {
+    content = "[]";
+
+    sha = "";
+
+    fileExists = false;
+
+    Serial.println(
+      "Daily JSON not found."
+    );
+
+    Serial.println(
+      "Will create new file."
+    );
+
+    return true;
+  }
+
+  // =====================================
+  // 其他錯誤
+  // =====================================
+
+  if (httpCode != 200)
+  {
+    Serial.println(
+      "GitHub GET FAILED"
+    );
+
+    Serial.println(
+      response
+    );
+
+    return false;
+  }
+
+  // =====================================
+  // 解析 GitHub Response
+  // =====================================
+
+  JsonDocument doc;
+
+  DeserializationError error =
+    deserializeJson(
+      doc,
+      response
+    );
+
+  if (error)
+  {
+    Serial.print(
+      "GitHub JSON parse ERROR: "
+    );
+
+    Serial.println(
+      error.c_str()
+    );
+
+    return false;
+  }
+
+  sha =
+    doc["sha"].as<String>();
+
+  String encoded =
+    doc["content"].as<String>();
+
+  content =
+    base64Decode(encoded);
+
+  if (content.length() == 0)
+  {
+    Serial.println(
+      "GitHub content decode ERROR"
+    );
+
+    return false;
+  }
+
+  fileExists = true;
+
+  return true;
+}
+
+// =====================================================
+// 上傳最近一次內部溫度
+// =====================================================
+
+bool uploadTemperatureToGitHub()
+{
+  if (!temperatureValid)
+  {
+    Serial.println(
+      "No valid temperature data"
+    );
+
+    return false;
+  }
+
+  if (WiFi.status() != WL_CONNECTED)
+  {
+    Serial.println(
+      "GitHub skipped: WiFi offline"
+    );
+
+    return false;
+  }
+
+  String date =
+    getDateString();
+
+  String timeString =
+    getTimeString();
+
+  if (
+    date.length() == 0 ||
+    timeString.length() == 0
+  )
+  {
+    Serial.println(
+      "GitHub skipped: NTP time unavailable"
+    );
+
+    return false;
+  }
+
+  Serial.println();
+  Serial.println(
+    "================================"
+  );
+
+  Serial.println(
+    "GitHub upload"
+  );
+
+  Serial.print(
+    "File: "
+  );
+
+  Serial.print(date);
+
+  Serial.println(
+    ".json"
+  );
+
+  // =====================================
+  // 讀取原有檔案
+  // =====================================
+
+  String oldContent;
+
+  String sha;
+
+  bool fileExists = false;
+
+  if (
+    !getGitHubFile(
+      oldContent,
+      sha,
+      fileExists
+    )
+  )
+  {
+    return false;
+  }
+
+  // =====================================
+  // Parse 當日 JSON
+  // =====================================
+
+  JsonDocument dataDoc;
+
+  DeserializationError error =
+    deserializeJson(
+      dataDoc,
+      oldContent
+    );
+
+  if (error)
+  {
+    Serial.print(
+      "Daily JSON parse ERROR: "
+    );
+
+    Serial.println(
+      error.c_str()
+    );
+
+    return false;
+  }
+
+  if (!dataDoc.is<JsonArray>())
+  {
+    Serial.println(
+      "Daily JSON must be []"
+    );
+
+    return false;
+  }
+
+  JsonArray records =
+    dataDoc.as<JsonArray>();
+
+  // =====================================
+  // 加入最新一筆
+  // =====================================
+
+  JsonObject record =
+    records.add<JsonObject>();
+
+  record["time"] =
+    timeString;
+
+  record["chip_temperature_c"] =
+    round(
+      latestChipTemp * 100.0
+    ) / 100.0;
+
+  record["rssi_dbm"] =
+    WiFi.RSSI();
+
+  // =====================================
+  // JSON -> String
+  // =====================================
+
+  String newContent;
+
+  serializeJsonPretty(
+    dataDoc,
+    newContent
+  );
+
+  // =====================================
+  // Base64
+  // =====================================
+
+  String encoded =
+    base64Encode(
+      newContent
+    );
+
+  if (encoded.length() == 0)
+  {
+    return false;
+  }
+
+  // =====================================
+  // GitHub PUT Request
+  // =====================================
+
+  JsonDocument requestDoc;
+
+  requestDoc["message"] =
+    "Add ESP32-C3 chip temperature";
+
+  requestDoc["content"] =
+    encoded;
+
+  requestDoc["branch"] =
+    GITHUB_BRANCH;
+
+  // 更新現有檔案時必須提供 SHA
+  if (fileExists)
+  {
+    requestDoc["sha"] =
+      sha;
+  }
+
+  String requestBody;
+
+  serializeJson(
+    requestDoc,
+    requestBody
+  );
+
+  // =====================================
+  // PUT
+  // =====================================
+
+  WiFiClientSecure client;
+
+  client.setInsecure();
+
+  HTTPClient https;
+
+  String apiURL =
+    getGitHubAPI();
+
+  if (
+    !https.begin(
+      client,
+      apiURL
+    )
+  )
+  {
+    Serial.println(
+      "GitHub PUT HTTPS ERROR"
+    );
+
+    return false;
+  }
+
+  https.addHeader(
+    "Authorization",
+    "Bearer " +
+    String(GITHUB_TOKEN)
+  );
+
+  https.addHeader(
+    "Accept",
+    "application/vnd.github+json"
+  );
+
+  https.addHeader(
+    "X-GitHub-Api-Version",
+    "2022-11-28"
+  );
+
+  https.addHeader(
+    "User-Agent",
+    "ESP32-C3-Temperature-Logger"
+  );
+
+  https.addHeader(
+    "Content-Type",
+    "application/json"
+  );
+
+  int httpCode =
+    https.PUT(
+      requestBody
+    );
+
+  String response =
+    https.getString();
+
+  https.end();
+
+  Serial.print(
+    "GitHub PUT: "
+  );
+
+  Serial.println(
+    httpCode
+  );
+
+  // =====================================
+  // 200 更新
+  // 201 新建
+  // =====================================
+
+  if (
+    httpCode == 200 ||
+    httpCode == 201
+  )
+  {
+    Serial.println(
+      "GitHub upload SUCCESS"
+    );
+
+    Serial.print(
+      "Time : "
+    );
+
+    Serial.println(
+      timeString
+    );
+
+    Serial.print(
+      "Chip Temp : "
+    );
+
+    Serial.print(
+      latestChipTemp,
+      2
+    );
+
+    Serial.println(
+      " C"
+    );
+
+    Serial.println(
+      "================================"
+    );
+
+    return true;
+  }
+
+  Serial.println(
+    "GitHub upload FAILED"
+  );
+
+  Serial.println(
+    response
+  );
+
+  return false;
+}
+
+// =====================================================
+// 檢查是否到整10分鐘
+// =====================================================
+
+void checkScheduledUpload()
+{
+  struct tm timeinfo;
+
+  if (!getLocalTime(&timeinfo))
+  {
+    return;
+  }
+
+  // 只在：
+  // 00 10 20 30 40 50 分執行
+
+  if (
+    (timeinfo.tm_min % 10) != 0
+  )
+  {
+    return;
+  }
+
+  int year =
+    timeinfo.tm_year;
+
+  int day =
+    timeinfo.tm_yday;
+
+  int hour =
+    timeinfo.tm_hour;
+
+  int minute =
+    timeinfo.tm_min;
+
+  // =====================================
+  // 防止同一分鐘重複 PUT
+  // =====================================
+
+  if (
+    year == lastUploadYear &&
+    day == lastUploadDay &&
+    hour == lastUploadHour &&
+    minute == lastUploadMinute
+  )
+  {
+    return;
+  }
+
+  // =====================================
+  // 記錄這次時間點
+  // =====================================
+
+  lastUploadYear =
+    year;
+
+  lastUploadDay =
+    day;
+
+  lastUploadHour =
+    hour;
+
+  lastUploadMinute =
+    minute;
+
+  Serial.println();
+
+  Serial.println(
+    "*** 10-minute upload point ***"
+  );
+
+  // 注意：
+  // 這裡不重新量測
+  // 使用最近一次每10秒量測所得數值
+
+  uploadTemperatureToGitHub();
+}
+
+// =====================================================
+// 每10秒讀內部晶片溫度
+// =====================================================
+
+void readAndPrintTemperature()
+{
+  latestChipTemp =
+    temperatureRead();
+
+  temperatureValid = true;
+
+  Serial.println();
+  Serial.println(
+    "--------------------------------"
+  );
+
+  Serial.print(
+    getDateTimeString()
+  );
+
+  Serial.print(
+    " | Chip Temp: "
+  );
+
+  Serial.print(
+    latestChipTemp,
+    2
+  );
+
+  Serial.print(
+    " C"
+  );
+
+  // =====================================
+  // WiFi 狀態
+  // =====================================
+
+  if (
+    WiFi.status() ==
+    WL_CONNECTED
+  )
+  {
+    Serial.print(
+      " | WiFi: CONNECTED"
+    );
+
+    Serial.print(
+      " | RSSI: "
+    );
+
+    Serial.print(
+      WiFi.RSSI()
+    );
+
+    Serial.print(
+      " dBm"
+    );
+
+    Serial.print(
+      " | IP: "
+    );
+
+    Serial.print(
+      WiFi.localIP()
+    );
+  }
+  else
+  {
+    Serial.print(
+      " | WiFi: DISCONNECTED"
+    );
+  }
+
+  Serial.println();
+
+  Serial.println(
+    "--------------------------------"
+  );
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup()
+{
+  Serial.begin(115200);
+
+  delay(2000);
+
+  Serial.println();
+  Serial.println(
+    "================================"
+  );
+
+  Serial.println(
+    "ESP32-C3 Super Mini"
+  );
+
+  Serial.println(
+    "Internal Temperature Logger"
+  );
+
+  Serial.println(
+    "================================"
+  );
+
+  // =====================================
+  // WiFi Event
+  // =====================================
+
+  WiFi.onEvent(
+    WiFiEvent
+  );
+
+  // =====================================
+  // WiFi
+  //
+  // 使用前面已經測試成功的方式
+  // =====================================
+
+  connectWiFi();
+
+  // =====================================
+  // 等待 WiFi
+  // 最多30秒
+  // =====================================
+
+  unsigned long startTime =
+    millis();
+
+  Serial.print(
+    "Waiting WiFi"
+  );
+
+  while (
+    WiFi.status() != WL_CONNECTED &&
+    millis() - startTime < 30000
+  )
+  {
+    Serial.print(".");
+
+    delay(500);
+  }
+
+  Serial.println();
+
+  if (
+    WiFi.status() ==
+    WL_CONNECTED
+  )
+  {
+    Serial.println(
+      "WiFi CONNECTED"
+    );
+
+    Serial.print(
+      "IP   : "
+    );
+
+    Serial.println(
+      WiFi.localIP()
+    );
+
+    Serial.print(
+      "RSSI : "
+    );
+
+    Serial.print(
+      WiFi.RSSI()
+    );
+
+    Serial.println(
+      " dBm"
+    );
+
+    // NTP
+    syncTime();
+  }
+  else
+  {
+    Serial.println(
+      "Initial WiFi connection FAILED"
+    );
+  }
+
+  // =====================================
+  // 開機立即量一次
+  // =====================================
+
+  readAndPrintTemperature();
+
+  lastReadTime =
+    millis();
+
+  lastWiFiRetry =
+    millis();
+
+  Serial.println();
+  Serial.println(
+    "System Ready"
+  );
+
+  Serial.println(
+    "Temperature : every 10 sec"
+  );
+
+  Serial.println(
+    "GitHub : xx:00 / 10 / 20 / 30 / 40 / 50"
+  );
+}
+
+// =====================================================
+// LOOP
+// =====================================================
+
+void loop()
+{
+  // =====================================
+  // 每10秒量測一次
+  // =====================================
+
+  if (
+    millis() - lastReadTime >=
+    READ_INTERVAL
+  )
+  {
+    lastReadTime =
+      millis();
+
+    readAndPrintTemperature();
+  }
+
+  // =====================================
+  // WiFi 掉線
+  //
+  // 每30秒才重新嘗試一次
+  // =====================================
+
+  if (
+    WiFi.status() !=
+    WL_CONNECTED
+  )
+  {
+    if (
+      millis() - lastWiFiRetry >=
+      WIFI_RETRY_INTERVAL
+    )
+    {
+      lastWiFiRetry =
+        millis();
+
+      Serial.println();
+      Serial.println(
+        "Retry WiFi..."
+      );
+
+      WiFi.reconnect();
+    }
+  }
+
+  // =====================================
+  // WiFi 正常時檢查 GitHub 時程
+  // =====================================
+
+  if (
+    WiFi.status() ==
+    WL_CONNECTED
+  )
+  {
+    checkScheduledUpload();
+  }
+
+  delay(100);
+}

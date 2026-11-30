@@ -68,5 +68,10 @@
     "time": "16:40:00",
     "chip_temperature_c": 34.3,
     "rssi_dbm": -34
+  },
+  {
+    "time": "16:50:00",
+    "chip_temperature_c": 34.3,
+    "rssi_dbm": -34
   }
 ]

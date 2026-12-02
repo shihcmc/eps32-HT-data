@@ -1,2 +1,2 @@
-
+42OL_SHTC3_261202：esp32 c3 mini oled 0.42，連接SHTC3(3.3V/GND/SDA接GPIO 5/SCL接GPIO 6)，每秒輸出結果在螢幕上。
 使用esp32 c3 super mini連上wifi_SSID=RichAge_A5，每十秒輸出內部溫度與連線狀況結果到Serial，並將每10分鐘將最近一次內部溫度量測資料寫入 https://github.com/shihcmc/eps32-HT-data/tree/main→ 一天一個 JSON，例如 2026-11-27.json → 每天自動換新檔
